@@ -1,0 +1,47 @@
+# CI/CD job definition for multi-repo contribution tracking.
+# Dual trigger: CD step for primary repo + cron for all repos.
+
+stages:
+  - deploy
+  - scheduled
+
+variables:
+  TRINO_HOST: trino.external.example.com
+
+# Paths that trigger the CD step (primary repo only)
+.tracked_paths: &tracked_paths
+  - models/**/*.sql
+  - models/**/*.yml
+  - models/**/*.md
+  - plugins/**/*
+
+# Contribution tracker job
+contributions-tracker:
+  stage: scheduled
+  image: python:3.9-slim
+  before_script:
+    - pip install python-gitlab pandas trino
+  script:
+    - python -m contributions
+  rules:
+    # Cron schedule: catches ALL repos, heals gaps from failed CD runs
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $RUN_CONTRIBUTIONS == "true"'
+    # CD step: immediate tracking for the primary repo on merge to main
+    - if: '$CI_COMMIT_REF_NAME == "main"'
+      changes: *tracked_paths
+      when: on_success
+  allow_failure: true
+  environment:
+    name: production
+
+# ─────────────────────────────────────────────────────────────
+# GitLab Schedule Configuration (set in UI):
+#
+#   Description: Contribution Tracker (every 6h)
+#   Cron:        0 */6 * * *
+#   Target:      main
+#   Variables:   RUN_CONTRIBUTIONS = true
+#
+# The schedule ensures secondary repos (without CI integration)
+# are tracked, and backfills any gaps from failed CD runs.
+# ─────────────────────────────────────────────────────────────
