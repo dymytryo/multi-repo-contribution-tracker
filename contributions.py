@@ -12,36 +12,33 @@ from typing import Dict, Optional, Tuple
 
 import pandas as pd
 
-from clients.gitlab_client import GitLabClient
-from clients.trino_client import TrinoClient
+from common.clients import GitLabClient, StarburstClient
+from common.utils import setup_logger
 
-logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = setup_logger()
 
-# Target table
-TARGET_CATALOG = "analytics"
-TARGET_SCHEMA = "metadata"
-TARGET_TABLE = "contributions"
+PROJECT_ID = GitLabClient.ProjectIds.EDWH_DBT
+TARGET_CATALOG = "bdc_redshift"
+TARGET_SCHEMA = "elementary"
+TARGET_TABLE = "data_products_contributions"
 FULL_TABLE = f"{TARGET_CATALOG}.{TARGET_SCHEMA}.{TARGET_TABLE}"
+DATA_PRODUCTS_PREFIX = "data_products/domains/"
 
-# Repositories to track. Add entries to monitor more repos.
+# Repos to track contributions for
 REPOS = [
     {
-        "project_id": 2690,
-        "repo_name": "backend-models",
-        "path_prefix": "models/",
+        "project_id": GitLabClient.ProjectIds.EDWH_DBT,
+        "repo_name": "edwh-dbt",
+        "path_prefix": "data_products/domains/",
     },
     {
-        "project_id": "platform/plugins",
-        "repo_name": "plugins",
+        "project_id": "dev-tools/claude-cowork-plugins",
+        "repo_name": "claude-cowork-plugins",
         "path_prefix": "plugins/",
     },
 ]
 
-# Fallback start date when table is empty (first run)
-INITIAL_SINCE = "2024-01-01T00:00:00+00:00"
-
-DDL = f"""CREATE TABLE IF NOT EXISTS {FULL_TABLE} (
+DDL = f"""CREATE OR REPLACE TABLE {FULL_TABLE} (
     repo_name VARCHAR,
     mr_iid VARCHAR,
     mr_title VARCHAR,
@@ -49,8 +46,8 @@ DDL = f"""CREATE TABLE IF NOT EXISTS {FULL_TABLE} (
     author_username VARCHAR,
     author_name VARCHAR,
     merged_at VARCHAR,
-    directory VARCHAR,
-    subdirectory VARCHAR,
+    domain VARCHAR,
+    data_product VARCHAR,
     files_changed VARCHAR,
     lines_added VARCHAR,
     lines_deleted VARCHAR,
@@ -73,31 +70,28 @@ def parse_diff_stats(diff_text: str) -> Tuple[int, int]:
     return added, deleted
 
 
-def extract_directory_parts(path: str, prefix: str) -> Tuple[Optional[str], Optional[str]]:
-    """Extract top-level directory and subdirectory from a path under the prefix."""
+def extract_domain_product(path: str, prefix: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extract domain and data_product from a file path under the given prefix."""
+    # prefix/<domain>/<product>/...
     parts = path.removeprefix(prefix).split("/")
-    directory = parts[0] if parts else None
-    subdirectory = parts[1] if len(parts) > 1 else None
-    return directory, subdirectory
+    domain = parts[0] if parts else None
+    product = parts[1] if len(parts) > 1 else None
+    return domain, product
 
 
-def collect_contributions(gl: GitLabClient, since: Optional[str] = None) -> pd.DataFrame:
-    """Fetch merged MRs touching tracked paths across all configured repos."""
-    if not since:
-        since = INITIAL_SINCE
+def collect_contributions(gl: GitLabClient, since_by_repo: Dict[str, Optional[str]]) -> pd.DataFrame:
+    """Fetch merged MRs touching tracked paths across all repos."""
+    default_since = datetime(2026, 4, 1, tzinfo=timezone.utc).isoformat()
 
     all_rows = []
     for repo in REPOS:
         project_id = repo["project_id"]
         repo_name = repo["repo_name"]
         prefix = repo["path_prefix"]
+        since = since_by_repo.get(repo_name) or default_since
 
         logger.info(f"[{repo_name}] Fetching merged MRs since {since}")
-        project = (
-            gl.get_project_by_id(project_id)
-            if isinstance(project_id, int)
-            else gl.get_project_by_namespace(project_id)
-        )
+        project = gl.get_project_by_id(project_id) if isinstance(project_id, int) else gl.get_project_by_namespace(project_id)
         mrs = project.mergerequests.list(
             state="merged",
             updated_after=since,
@@ -114,26 +108,26 @@ def collect_contributions(gl: GitLabClient, since: Optional[str] = None) -> pd.D
 
             file_changes = changes.get("changes", [])
 
-            dir_stats: Dict[Tuple[Optional[str], Optional[str]], dict] = {}
+            domain_stats: Dict[Tuple[Optional[str], Optional[str]], dict] = {}
             for change in file_changes:
                 path = change.get("new_path") or change.get("old_path") or ""
-                if prefix and not path.startswith(prefix):
+                if not path.startswith(prefix):
                     continue
-                directory, subdirectory = extract_directory_parts(path, prefix)
-                if not directory:
+                domain, product = extract_domain_product(path, prefix)
+                if not domain:
                     continue
-                key = (directory, subdirectory)
-                if key not in dir_stats:
-                    dir_stats[key] = {"files": 0, "added": 0, "deleted": 0}
-                dir_stats[key]["files"] += 1
+                key = (domain, product)
+                if key not in domain_stats:
+                    domain_stats[key] = {"files": 0, "added": 0, "deleted": 0}
+                domain_stats[key]["files"] += 1
                 added, deleted = parse_diff_stats(change.get("diff", ""))
-                dir_stats[key]["added"] += added
-                dir_stats[key]["deleted"] += deleted
+                domain_stats[key]["added"] += added
+                domain_stats[key]["deleted"] += deleted
 
-            if not dir_stats:
+            if not domain_stats:
                 continue
 
-            for (directory, subdirectory), stats in dir_stats.items():
+            for (domain, product), stats in domain_stats.items():
                 all_rows.append({
                     "repo_name": repo_name,
                     "mr_iid": mr.iid,
@@ -142,8 +136,8 @@ def collect_contributions(gl: GitLabClient, since: Optional[str] = None) -> pd.D
                     "author_username": mr.author.get("username", ""),
                     "author_name": mr.author.get("name", ""),
                     "merged_at": mr.merged_at,
-                    "directory": directory,
-                    "subdirectory": subdirectory,
+                    "domain": domain,
+                    "data_product": product,
                     "files_changed": stats["files"],
                     "lines_added": stats["added"],
                     "lines_deleted": stats["deleted"],
@@ -158,41 +152,43 @@ def collect_contributions(gl: GitLabClient, since: Optional[str] = None) -> pd.D
     return df
 
 
-def get_trino_connection() -> TrinoClient:
-    """Create a Trino client with network verification."""
-    host = os.environ.get("TRINO_HOST", "trino.example.com")
-    client = TrinoClient(env="prod")
-    client.host = host
-    logger.info(f"Connecting to Trino at {client.host}:{client.port}")
+def get_starburst_connection() -> StarburstClient:
+    """Create a StarburstClient pointed at the external host."""
+    os.environ["STARBURST_HOST"] = "starburst.lakeprod.billdot.io"
+    sb = StarburstClient(env="prod")
+    sb.host = "starburst.lakeprod.billdot.io"
+    logger.info(f"Connecting to Starburst at {sb.host}:{sb.port}")
 
     try:
-        sock = socket.create_connection((client.host, client.port), timeout=10)
+        sock = socket.create_connection((sb.host, sb.port), timeout=10)
         sock.close()
-        logger.info(f"TCP connection to {client.host}:{client.port} succeeded")
+        logger.info(f"TCP connection to {sb.host}:{sb.port} succeeded")
     except Exception as e:
-        logger.error(f"TCP connection to {client.host}:{client.port} FAILED: {e}")
+        logger.error(f"TCP connection to {sb.host}:{sb.port} FAILED: {e}")
         raise
 
-    client.connect()
-    return client
+    sb._connect()
+    return sb
 
 
-def get_high_water_mark(client: TrinoClient) -> Optional[str]:
-    """Get the max merged_at from the existing table."""
+def get_high_water_mark(sb: StarburstClient, repo_name: str) -> Optional[str]:
+    """Get the max merged_at for a specific repo. Returns None if no rows exist."""
     try:
-        rows = client.execute(f"SELECT MAX(merged_at) FROM {FULL_TABLE}")
+        rows = sb.execute(
+            f"SELECT MAX(merged_at) FROM {FULL_TABLE} WHERE repo_name = '{repo_name}'"
+        )
         val = rows[0][0] if rows and rows[0][0] else None
-        logger.info(f"High-water mark: {val}")
+        logger.info(f"[{repo_name}] High-water mark: {val}")
         return val
     except Exception as e:
         logger.info(f"Could not read high-water mark (table may not exist): {e}")
         return None
 
 
-def get_existing_mr_iids(client: TrinoClient, repo_name: str) -> set:
-    """Get mr_iids already in the table for a specific repo."""
+def get_existing_mr_iids(sb: StarburstClient, repo_name: str) -> set:
+    """Get set of mr_iids already in the table for a specific repo."""
     try:
-        rows = client.execute(
+        rows = sb.execute(
             f"SELECT DISTINCT mr_iid FROM {FULL_TABLE} WHERE repo_name = '{repo_name}'"
         )
         return set(str(r[0]) for r in rows)
@@ -200,50 +196,76 @@ def get_existing_mr_iids(client: TrinoClient, repo_name: str) -> set:
         return set()
 
 
-def write_to_trino(df: pd.DataFrame, client: TrinoClient) -> None:
-    """Append new contribution rows to the Trino table."""
+def is_table_healthy(sb: StarburstClient) -> bool:
+    """Check if all repos have data. If any repo is missing, table needs rebuild."""
+    try:
+        rows = sb.execute(
+            f"SELECT repo_name, COUNT(*) FROM {FULL_TABLE} GROUP BY 1"
+        )
+        if not rows:
+            return False
+        loaded_repos = set(r[0] for r in rows)
+        expected_repos = set(r["repo_name"] for r in REPOS)
+        if not expected_repos.issubset(loaded_repos):
+            missing = expected_repos - loaded_repos
+            logger.info(f"Missing repos in table: {missing} - triggering rebuild")
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def write_to_starburst(df: pd.DataFrame, sb: StarburstClient) -> None:
+    """Append contributions to Starburst table."""
     if df.empty:
         logger.info("No new data to write.")
         return
 
-    logger.info("Ensuring table exists...")
-    client.execute(DDL)
     logger.info(f"Inserting {len(df)} rows...")
-    client.write_dataframe(
+    sb.write_dataframe(
         df=df,
         table_name=TARGET_TABLE,
         target_schema=TARGET_SCHEMA,
         catalog=TARGET_CATALOG,
+        mode="append",
         chunksize=500,
     )
     logger.info(f"Done. Appended {len(df)} rows to {FULL_TABLE}")
 
 
 def main():
-    client = get_trino_connection()
+    sb = get_starburst_connection()
     try:
-        since = get_high_water_mark(client)
+        # Self-healing: if any repo is missing data, wipe and rebuild
+        if not is_table_healthy(sb):
+            logger.info("Table unhealthy or missing repos - rebuilding from scratch")
+            sb.execute(f"DROP TABLE IF EXISTS {FULL_TABLE}")
+            sb.execute(DDL.replace("CREATE OR REPLACE TABLE", "CREATE TABLE IF NOT EXISTS"))
+            since_by_repo = {repo["repo_name"]: None for repo in REPOS}
+        else:
+            since_by_repo = {}
+            for repo in REPOS:
+                since_by_repo[repo["repo_name"]] = get_high_water_mark(sb, repo["repo_name"])
 
-        gl = GitLabClient()
-        df = collect_contributions(gl, since=since)
+        # Collect from GitLab
+        gl = GitLabClient(local_repository_path=".")
+        df = collect_contributions(gl, since_by_repo=since_by_repo)
 
-        # Deduplicate per repo
+        # Deduplicate per repo against what's already in the table, write per repo
         if not df.empty:
-            before = len(df)
-            keep = []
             for repo_name in df["repo_name"].unique():
-                existing = get_existing_mr_iids(client, repo_name)
+                existing = get_existing_mr_iids(sb, repo_name)
                 repo_df = df[df["repo_name"] == repo_name]
                 new_rows = repo_df[~repo_df["mr_iid"].astype(str).isin(existing)]
-                keep.append(new_rows)
-            df = pd.concat(keep, ignore_index=True) if keep else pd.DataFrame()
-            skipped = before - len(df)
-            if skipped:
-                logger.info(f"Skipped {skipped} rows (MRs already in table)")
-
-        write_to_trino(df, client)
+                if not new_rows.empty:
+                    logger.info(f"[{repo_name}] Writing {len(new_rows)} new rows")
+                    write_to_starburst(new_rows, sb)
+                else:
+                    logger.info(f"[{repo_name}] No new rows")
+        else:
+            logger.info("No contributions found")
     finally:
-        client.close()
+        sb.close()
 
 
 if __name__ == "__main__":
